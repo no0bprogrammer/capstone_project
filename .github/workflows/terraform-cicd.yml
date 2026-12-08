@@ -1,0 +1,256 @@
+name: Terraform GCP GitOps CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "deployments/**"
+      - "terraform_modules/**"
+  push:
+    branches: [main]
+    paths:
+      - "deployments/**"
+  workflow_dispatch:
+    inputs:
+      deployment_dir:
+        description: "Target deployment directory (e.g., deployments/dev/my-bucket)"
+        required: true
+        type: string
+      action:
+        description: "Terraform command to run"
+        required: true
+        default: "plan"
+        type: choice
+        options:
+          - plan
+          - apply
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+env:
+  TF_IN_AUTOMATION: "true"
+
+jobs:
+  detect-stacks:
+    name: Detect Changed Terraform Stacks
+    runs-on: ubuntu-latest
+    outputs:
+      stacks: ${{ steps.filter.outputs.stacks }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Identify target deployment directories
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            STACKS_JSON=$(jq -cn --arg dir "${{ inputs.deployment_dir }}" '[$dir]')
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+            RAW_CHANGED=$(git diff --name-only --diff-filter=ACMR "$BASE_SHA" "$HEAD_SHA" -- deployments/ | awk -F/ 'NF>=3 {print $1"/"$2"/"$3}' | sort -u)
+            CHANGED=""
+            for d in $RAW_CHANGED; do
+              if [ -d "$d" ]; then
+                CHANGED="${CHANGED}${d}"$'\n'
+              fi
+            done
+            STACKS_JSON=$(printf '%s' "$CHANGED" | jq -R . | jq -sc 'map(select(length > 0))')
+          else
+            BEFORE_SHA="${{ github.event.before }}"
+            if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              RAW_CHANGED=$(git diff --name-only --diff-filter=ACMR "$BEFORE_SHA" "${{ github.sha }}" -- deployments/ | awk -F/ 'NF>=3 {print $1"/"$2"/"$3}' | sort -u)
+            elif git rev-parse HEAD~1 >/dev/null 2>&1; then
+              RAW_CHANGED=$(git diff --name-only --diff-filter=ACMR HEAD~1 HEAD -- deployments/ | awk -F/ 'NF>=3 {print $1"/"$2"/"$3}' | sort -u)
+            else
+              RAW_CHANGED=$(git ls-files deployments/ | awk -F/ 'NF>=3 {print $1"/"$2"/"$3}' | sort -u)
+            fi
+            CHANGED=""
+            for d in $RAW_CHANGED; do
+              if [ -d "$d" ]; then
+                CHANGED="${CHANGED}${d}"$'\n'
+              fi
+            done
+            STACKS_JSON=$(printf '%s' "$CHANGED" | jq -R . | jq -sc 'map(select(length > 0))')
+          fi
+          echo "Detected stacks: $STACKS_JSON"
+          echo "stacks=$STACKS_JSON" >> "$GITHUB_OUTPUT"
+
+  terraform-plan:
+    name: "Terraform Plan (${{ matrix.stack }})"
+    needs: detect-stacks
+    if: >-
+      needs.detect-stacks.outputs.stacks != '' &&
+      needs.detect-stacks.outputs.stacks != '[]' &&
+      (github.event_name == 'pull_request' ||
+       (github.event_name == 'workflow_dispatch' && inputs.action == 'plan'))
+    runs-on: ubuntu-latest
+    env:
+      HAS_GCP_SA_KEY: ${{ secrets.GCP_SA_KEY != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        stack: ${{ fromJson(needs.detect-stacks.outputs.stacks) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.stack }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        if: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' && vars.GCP_SERVICE_ACCOUNT != '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to Google Cloud (Service Account Key Fallback)
+        if: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER == '' && env.HAS_GCP_SA_KEY == 'true' }}
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.8.5"
+          terraform_wrapper: false
+
+      - name: Terraform Format Check
+        id: fmt
+        run: |
+          set -o pipefail
+          terraform fmt -check -diff -recursive 2>&1 | tee fmt_output.txt
+        continue-on-error: true
+
+      - name: Terraform Init
+        id: init
+        run: |
+          set -o pipefail
+          terraform init -no-color -input=false 2>&1 | tee init_output.txt
+        continue-on-error: true
+
+      - name: Terraform Validate
+        id: validate
+        if: steps.init.outcome == 'success'
+        run: |
+          set -o pipefail
+          terraform validate -no-color 2>&1 | tee validate_output.txt
+        continue-on-error: true
+
+      - name: Terraform Plan
+        id: plan
+        if: steps.validate.outcome == 'success'
+        run: |
+          set -o pipefail
+          terraform plan -no-color -input=false -out=tfplan 2>&1 | tee plan_output.txt
+        continue-on-error: true
+
+      - name: Comment Plan Summary on Pull Request
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = '${{ matrix.stack }}';
+            const readSafe = (f) => fs.existsSync(`${path}/${f}`) ? fs.readFileSync(`${path}/${f}`, 'utf8') : '';
+            const sections = [];
+            if ('${{ steps.fmt.outcome }}' !== 'success' && readSafe('fmt_output.txt')) {
+              sections.push('# terraform fmt -check -diff\n' + readSafe('fmt_output.txt'));
+            }
+            const mainOut = readSafe('plan_output.txt') || readSafe('validate_output.txt') || readSafe('init_output.txt');
+            if (mainOut) sections.push(mainOut);
+            const output = sections.join('\n\n').slice(-60000);
+            const ok = (
+              '${{ steps.fmt.outcome }}' === 'success' &&
+              '${{ steps.init.outcome }}' === 'success' &&
+              '${{ steps.validate.outcome }}' === 'success' &&
+              '${{ steps.plan.outcome }}' === 'success'
+            );
+            const header = `### ${ok ? '✅' : '❌'} Terraform Plan — \`${path}\``;
+            const body = `${header}
+            * **Format:** \`${{ steps.fmt.outcome }}\` | **Init:** \`${{ steps.init.outcome }}\` | **Validate:** \`${{ steps.validate.outcome }}\` | **Plan:** \`${{ steps.plan.outcome }}\`
+
+            <details><summary>Show Output</summary>
+
+            \`\`\`terraform
+            ${output}
+            \`\`\`
+
+            </details>
+            *Triggered by commit \`${context.sha.slice(0, 7)}\`. Approve & merge this PR to trigger \`terraform apply\`.*`;
+
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body
+            });
+
+      - name: Enforce Pipeline Gate
+        if: >-
+          steps.fmt.outcome != 'success' ||
+          steps.init.outcome != 'success' ||
+          steps.validate.outcome != 'success' ||
+          steps.plan.outcome != 'success'
+        run: |
+          echo "::error::Terraform plan check failed for ${{ matrix.stack }}. ADK CI/CD Troubleshooter will inspect logs."
+          exit 1
+
+  terraform-apply:
+    name: "Terraform Apply (${{ matrix.stack }})"
+    needs: detect-stacks
+    if: >-
+      needs.detect-stacks.outputs.stacks != '' &&
+      needs.detect-stacks.outputs.stacks != '[]' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && inputs.action == 'apply'))
+    runs-on: ubuntu-latest
+    env:
+      HAS_GCP_SA_KEY: ${{ secrets.GCP_SA_KEY != '' }}
+    concurrency:
+      group: terraform-apply-${{ matrix.stack }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        stack: ${{ fromJson(needs.detect-stacks.outputs.stacks) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.stack }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        if: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' && vars.GCP_SERVICE_ACCOUNT != '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to Google Cloud (Service Account Key Fallback)
+        if: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER == '' && env.HAS_GCP_SA_KEY == 'true' }}
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.8.5"
+          terraform_wrapper: false
+
+      - name: Terraform Init & Apply
+        run: |
+          set -o pipefail
+          terraform init -no-color -input=false
+          terraform apply -auto-approve -no-color -input=false
